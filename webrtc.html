@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="zh-Hans">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WebRTC 出口检查</title>
+<style>
+  :root { color-scheme: light dark; font: 16px/1.6 system-ui; }
+  body { margin: 4rem auto; width: min(90%, 34rem); }
+  button { font: inherit; padding: .55rem .9rem; cursor: pointer; }
+  output { display: block; margin-top: 1.2rem; white-space: pre-wrap; }
+</style>
+<h1>WebRTC 出口检查</h1>
+<p>在你使用 Claude 的浏览器里运行。点击后，此页会向 Google 的公开 STUN 服务发送测试请求，并把浏览器返回的地址与已记录的达拉斯出口比较。</p>
+<button id="test">运行 WebRTC 检测</button>
+<output id="result" aria-live="polite"></output>
+<script>
+const baseline = %%BASELINE%%;
+const webToken = %%WEB_TOKEN%%;
+const button = document.querySelector('#test');
+const result = document.querySelector('#result');
+function show(state, message) {
+  result.textContent = message;
+  fetch('/webrtc-result', { method: 'POST', headers: { 'X-Web-Token': webToken }, body: state })
+    .catch(() => {});
+}
+button.onclick = async () => {
+  if (!window.RTCPeerConnection) {
+    show('unsupported', '此浏览器未向测试页提供 WebRTC 接口，无法检查这条连接。');
+    return;
+  }
+  button.disabled = true;
+  result.textContent = '正在检查浏览器实时连接看到的网络地址…';
+  const candidates = new Set();
+  let connection;
+  try {
+    connection = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
+    connection.onicecandidate = ({ candidate }) => {
+      if (!candidate) return;
+      const address = candidate.address || candidate.candidate.split(' ')[4];
+      if (address) candidates.add(address);
+    };
+    connection.createDataChannel('test');
+    await connection.setLocalDescription(await connection.createOffer());
+    await new Promise(resolve => setTimeout(resolve, 5000));
+    const publicAddresses = [...candidates].filter(address =>
+      !/^(?:localhost$|.*\.local$|127\.|10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|169\.254\.|::1$|fe[89ab]|f[cd])/i.test(address)
+    );
+    if (!publicAddresses.length) {
+      show('not_seen', '本次没有看到公网地址。浏览器隐藏地址或测试服务无法连通，都可能出现这个结果。');
+    } else if (!baseline) {
+      show('unknown', '看到了公网地址。记录达拉斯出口后才能比较。');
+    } else if (publicAddresses.every(address => address === baseline)) {
+      show('aligned', '这次测试看到的公网地址和达拉斯出口一致。');
+    } else {
+      show('different', '浏览器实时连接出现了不同的公网地址。请检查浏览器的 WebRTC 设置。\n' + publicAddresses.join('\n'));
+    }
+  } catch {
+    show('unknown', '浏览器未能完成检测。');
+  } finally {
+    connection?.close();
+    button.disabled = false;
+  }
+};
+</script>
+</html>
