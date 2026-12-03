@@ -23,6 +23,7 @@ import time
 RUNTIME = Path.home() / "Library/Application Support/Claude Network Guard"
 BASELINE = RUNTIME / "baseline.json"
 STATE = RUNTIME / "status.json"
+EVENTS = RUNTIME / "events.json"
 PROFILE = "Shadowrocket-Mac-Dallas-断流熔断.db"
 PREFS = (Path.home() / "Library/Group Containers/group.com.liguangming.Shadowrocket"
          / "Library/Preferences/group.com.liguangming.Shadowrocket.plist")
@@ -34,6 +35,7 @@ PROXY_ENV = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy",
              "https_proxy", "all_proxy", "no_proxy")
 CHECK_INTERVAL = 4
 HEALTH_LIFETIME = 9
+EVENT_LIMIT = 200
 
 
 def run(*command, timeout=4):
@@ -79,27 +81,99 @@ def verify_profile():
         raise ValueError("请在 Shadowrocket 启用「Shadowrocket-Mac-Dallas-断流熔断.conf」。")
 
 
+class ProbeFailure(ValueError):
+    def __init__(self, code, reason, address=None):
+        super().__init__(reason)
+        self.code = code
+        self.address = address
+
+
+def probe_error(code, http_status, proxy_status, tls_time):
+    if code == 28:
+        if proxy_status == 200 and tls_time == 0:
+            return "已连上 Shadowrocket，但与网站建立安全连接超时"
+        if tls_time > 0:
+            return "已连上网站，但等待检测结果超时"
+        return "等待代理建立连接超时"
+    if proxy_status >= 400:
+        return f"Shadowrocket 无法打开连接（HTTP {proxy_status}）"
+    if http_status >= 400:
+        return f"网站返回错误（HTTP {http_status}）"
+    return {
+        5: "无法解析代理地址",
+        6: "无法解析网站域名",
+        7: "连不上本机 Shadowrocket 代理",
+        35: "建立安全连接失败",
+        52: "网站未返回数据",
+        55: "发送检测请求失败",
+        56: "读取结果时连接中断",
+        60: "网站证书验证失败",
+        63: "网站返回的检测数据超过大小限制",
+    }.get(code, f"检测请求失败（错误码 {code}）")
+
+
 def trace(host):
-    response = run("/usr/bin/curl", "-qfsS", "--noproxy", "", "--proxy",
-                   f"http://{UPSTREAM[0]}:{UPSTREAM[1]}", "--connect-timeout", "5",
-                   "--max-time", "6", "--max-filesize", "16384",
-                   f"https://{host}/cdn-cgi/trace", timeout=7)
-    data = dict(line.split("=", 1) for line in response.splitlines() if "=" in line)
-    address = ipaddress.ip_address(data.get("ip", ""))
-    if not address.is_global or address.version != 4 or data.get("loc") != "US":
-        raise ValueError("Claude 出口未通过美国公网 IPv4 检查。")
+    try:
+        response = subprocess.run([
+            "/usr/bin/curl", "-qfsS", "--noproxy", "", "--proxy",
+            f"http://{UPSTREAM[0]}:{UPSTREAM[1]}", "--connect-timeout", "5",
+            "--max-time", "6", "--max-filesize", "16384",
+            "--write-out", "\n%{http_code} %{http_connect} %{time_appconnect}",
+            f"https://{host}/cdn-cgi/trace",
+        ], capture_output=True, text=True, errors="replace", timeout=7)
+    except subprocess.TimeoutExpired as error:
+        raise ProbeFailure("probe", f"{host}：检测请求超时") from error
+    except OSError as error:
+        raise ProbeFailure("probe", f"{host}：无法发起检测请求") from error
+    body, _, metadata = response.stdout.rpartition("\n")
+    if response.returncode:
+        try:
+            http, proxy, tls = metadata.split()
+            reason = probe_error(response.returncode, int(http), int(proxy), float(tls))
+        except ValueError:
+            reason = probe_error(response.returncode, 0, 0, 0)
+        raise ProbeFailure("probe", f"{host}：{reason}")
+    data = dict(line.split("=", 1) for line in body.splitlines() if "=" in line)
+    try:
+        address = ipaddress.ip_address(data.get("ip", ""))
+    except ValueError as error:
+        raise ProbeFailure("probe", f"{host}：检测结果没有有效的公网地址") from error
+    if not address.is_global or address.version != 4:
+        raise ProbeFailure("address", f"{host}：检测到的出口不符合美国公网 IPv4 要求")
+    if data.get("loc") != "US":
+        raise ProbeFailure("address", f"{host}：检测到的出口不符合美国公网 IPv4 要求", str(address))
     return str(address)
 
 
-def fixed_egress():
+def probe_endpoint(host):
+    start = time.monotonic()
+    try:
+        address = trace(host)
+    except ProbeFailure as error:
+        return dict(host=host, code=error.code, address=error.address,
+                    durationMs=round((time.monotonic() - start) * 1000),
+                    reason=str(error).removeprefix(host + "："))
+    return dict(host=host, code="ready", address=address,
+                durationMs=round((time.monotonic() - start) * 1000), reason=None)
+
+
+def fixed_egress(probes=None):
     with ThreadPoolExecutor(max_workers=2) as pool:
-        api_ip, web_ip = pool.map(trace, TRACE_HOSTS)
+        results = list(pool.map(probe_endpoint, TRACE_HOSTS))
+    if probes is not None:
+        probes.extend(results)
+    errors = [result for result in results if result["code"] != "ready"]
+    if errors:
+        code = "address" if any(error["code"] == "address" for error in errors) else "probe"
+        reason = "；".join(f'{error["host"]}：{error["reason"]}' for error in errors)
+        raise ProbeFailure(code, reason + "。")
+    api_ip, web_ip = (result["address"] for result in results)
     if api_ip != web_ip:
-        raise ValueError("Claude 网站与 API 的出口 IPv4 不一致。")
+        raise ProbeFailure("address", "Claude 网页与 Claude Code 服务看到的出口不一致。")
     return api_ip
 
 
-def check(baseline):
+def check(baseline, probes=None):
     try:
         interface = tunnel_status()
     except ValueError as error:
@@ -118,11 +192,9 @@ def check(baseline):
     if not baseline:
         return False, "baseline", "尚未记录达拉斯出口基准。"
     try:
-        observed = fixed_egress()
-    except ValueError as error:
-        return False, "address", str(error)
-    except (OSError, subprocess.SubprocessError):
-        return False, "probe", "Claude 网页或服务地址未返回有效的出口检测结果。"
+        observed = fixed_egress(probes)
+    except ProbeFailure as error:
+        return False, error.code, str(error)
     try:
         if tunnel_status() != interface:
             return False, "network_change", "检测期间 Shadowrocket 的连接发生变化。"
@@ -341,12 +413,38 @@ class Bridge(BaseHTTPRequestHandler):
 def monitor(parent=None):
     RUNTIME.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (RUNTIME / "monitor.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return 75
         serve(parent)
+        return 0
+
+
+class EventHistory:
+    def __init__(self):
+        saved = read_json(EVENTS)
+        entries = saved.get("events", []) if isinstance(saved, dict) else []
+        self.entries = [event for event in entries if isinstance(event, dict)
+                        and {"id", "code", "reason", "checked"} <= event.keys()] if isinstance(entries, list) else []
+        self.last = (self.entries[0]["code"], self.entries[0]["reason"]) if self.entries else None
+
+    def record(self, code, reason, checked):
+        if code == "ready":
+            if self.last is None or self.last[0] == "ready":
+                return
+            reason = "已重新确认原来的达拉斯出口，受保护会话可以联网。"
+        if self.last == (code, reason):
+            return
+        event = dict(id=secrets.token_hex(8), code=code, reason=reason, checked=checked)
+        entries = [event, *self.entries[:EVENT_LIMIT-1]]
+        write_json(EVENTS, {"events": entries})
+        self.entries = entries
+        self.last = code, reason
 
 
 def serve(parent):
-    control = {"revision": 0, "stop": False, "paused": False}
+    control = {"revision": 0, "stop": False, "paused": False, "network_change": False}
     gate = Gate(control)
     incoming, outgoing = socket.socketpair()
     outgoing.setblocking(False)
@@ -361,6 +459,8 @@ def serve(parent):
             control["stop"] = True
         elif sig == signal.SIGUSR2:
             control["paused"] = not control["paused"]
+        elif sig == signal.SIGUSR1:
+            control["network_change"] = True
 
     for sig in (signal.SIGTERM, signal.SIGUSR1, signal.SIGUSR2, signal.SIGHUP):
         signal.signal(sig, on_signal)
@@ -371,19 +471,28 @@ def serve(parent):
     server.web_result = None
     server.baseline = ""
     threading.Thread(target=server.serve_forever, daemon=True).start()
+    history = EventHistory()
     try:
         while not control["stop"] and (parent is None or os.getppid() == parent):
             revision = control["revision"]
+            if control["network_change"]:
+                control["network_change"] = False
+                if not control["paused"]:
+                    history.record("network_change", "Mac 检测到网络切换或刚从睡眠唤醒，正在重新确认达拉斯线路。", time.time())
             server.baseline = read_json(BASELINE).get("ip", "")
+            probes = []
             allowed, code, reason = ((False, "paused", "已手动断开受保护的 Claude Code。") if control["paused"]
-                               else check(server.baseline))
+                               else check(server.baseline, probes))
             if revision != control["revision"]:
                 gate.update(False)
                 continue
             gate.update(allowed, revision)
+            checked = time.time()
+            history.record(code, reason, checked)
             write_json(STATE, dict(allowed=allowed, code=code, reason=reason, port=server.server_port,
-                                   token=server.token, paused=control["paused"], checked=time.time(),
-                                   pid=os.getpid(), webRTC=server.web_result))
+                                   token=server.token, paused=control["paused"], checked=checked,
+                                   pid=os.getpid(), webRTC=server.web_result, baselineIPv4=server.baseline,
+                                   endpoints=[] if code == "network_change" else probes))
             if select.select([incoming], [], [], CHECK_INTERVAL)[0]:
                 incoming.recv(4096)
     finally:
@@ -434,7 +543,7 @@ def main():
     args = parser.parse_args()
     try:
         if args.action == "monitor":
-            monitor(int(args.args[0]) if args.args else None)
+            return monitor(int(args.args[0]) if args.args else None)
         elif args.action == "pin":
             if BASELINE.exists():
                 raise ValueError("已有达拉斯基准。请先核对出口，不自动覆盖。")
