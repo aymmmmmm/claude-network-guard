@@ -24,7 +24,7 @@ RUNTIME = Path.home() / "Library/Application Support/Claude Network Guard"
 BASELINE = RUNTIME / "baseline.json"
 STATE = RUNTIME / "status.json"
 EVENTS = RUNTIME / "events.json"
-PROFILE = "Shadowrocket-Mac-Dallas-断流熔断.db"
+PROFILE = "Shadowrocket-Mac-Oregon-断流熔断.db"
 PREFS = (Path.home() / "Library/Group Containers/group.com.liguangming.Shadowrocket"
          / "Library/Preferences/group.com.liguangming.Shadowrocket.plist")
 UPSTREAM = "127.0.0.1", 1082
@@ -33,8 +33,9 @@ DOMAINS = ("anthropic.com", "claude.ai", "claude.com", "claudeusercontent.com",
 TRACE_HOSTS = "api.anthropic.com", "claude.ai"
 PROXY_ENV = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy",
              "https_proxy", "all_proxy", "no_proxy")
-CHECK_INTERVAL = 4
-HEALTH_LIFETIME = 9
+CHECK_INTERVAL = 180  # Between checks while the exit is healthy.
+RETRY_INTERVAL = 4  # Between checks while blocked, so recovery stays quick.
+HEALTH_LIFETIME = 210  # Must outlast CHECK_INTERVAL plus one slow check.
 EVENT_LIMIT = 200
 
 
@@ -78,7 +79,7 @@ def verify_profile():
     if config.get(prefix + "GlobalRoutingMethod") != "Config":
         raise ValueError("请把 Shadowrocket「全局路由」切回「配置」。")
     if config.get(prefix + "CurrentRuleFileName") != PROFILE:
-        raise ValueError("请在 Shadowrocket 启用「Shadowrocket-Mac-Dallas-断流熔断.conf」。")
+        raise ValueError("请在 Shadowrocket 启用「Shadowrocket-Mac-Oregon-断流熔断.conf」。")
 
 
 class ProbeFailure(ValueError):
@@ -190,7 +191,7 @@ def check(baseline, probes=None):
         detail = str(error) if isinstance(error, ValueError) else "无法读取 Shadowrocket 的规则配置。"
         return False, "rules", detail
     if not baseline:
-        return False, "baseline", "尚未记录达拉斯出口基准。"
+        return False, "baseline", "尚未记录俄勒冈出口基准。"
     try:
         observed = fixed_egress(probes)
     except ProbeFailure as error:
@@ -201,8 +202,8 @@ def check(baseline, probes=None):
     except (OSError, ValueError, subprocess.SubprocessError):
         return False, "network_change", "复核出口时 Shadowrocket 的连接发生变化。"
     if observed != baseline:
-        return False, "address", "Claude 的出口与原来记录的达拉斯地址不同。"
-    return True, "ready", f"Shadowrocket {interface} · Claude 网页与 API 出口 IPv4 与达拉斯基准一致"
+        return False, "address", "Claude 的出口与原来记录的俄勒冈地址不同。"
+    return True, "ready", f"Shadowrocket {interface} · Claude 网页与 API 出口 IPv4 与俄勒冈基准一致"
 
 
 def diagnostics():
@@ -275,6 +276,7 @@ class Gate:
         self.revision = -1
         self.lock = threading.Lock()
         self.deadline = 0.0
+        self.expires = 0.0  # Wall clock: monotonic time stops while the Mac sleeps.
         self.streams = set()
 
     def allowed(self):
@@ -282,12 +284,14 @@ class Gate:
             return self.current()
 
     def current(self):
-        return self.revision == self.control["revision"] and time.monotonic() < self.deadline
+        return (self.revision == self.control["revision"] and time.monotonic() < self.deadline
+                and time.time() < self.expires)
 
     def update(self, allowed, revision=-1):
         with self.lock:
             self.revision = revision
             self.deadline = time.monotonic() + HEALTH_LIFETIME if allowed else 0
+            self.expires = time.time() + HEALTH_LIFETIME if allowed else 0
             closing = tuple(self.streams) if not allowed else ()
         for pair in closing:
             for sock in pair:
@@ -433,7 +437,7 @@ class EventHistory:
         if code == "ready":
             if self.last is None or self.last[0] == "ready":
                 return
-            reason = "已重新确认原来的达拉斯出口，受保护会话可以联网。"
+            reason = "已重新确认原来的俄勒冈出口，受保护会话可以联网。"
         if self.last == (code, reason):
             return
         event = dict(id=secrets.token_hex(8), code=code, reason=reason, checked=checked)
@@ -478,7 +482,7 @@ def serve(parent):
             if control["network_change"]:
                 control["network_change"] = False
                 if not control["paused"]:
-                    history.record("network_change", "Mac 检测到网络切换或刚从睡眠唤醒，正在重新确认达拉斯线路。", time.time())
+                    history.record("network_change", "Mac 检测到网络切换或刚从睡眠唤醒，正在重新确认俄勒冈线路。", time.time())
             server.baseline = read_json(BASELINE).get("ip", "")
             probes = []
             allowed, code, reason = ((False, "paused", "已手动断开受保护的 Claude Code。") if control["paused"]
@@ -493,8 +497,12 @@ def serve(parent):
                                    token=server.token, paused=control["paused"], checked=checked,
                                    pid=os.getpid(), webRTC=server.web_result, baselineIPv4=server.baseline,
                                    endpoints=[] if code == "network_change" else probes))
-            if select.select([incoming], [], [], CHECK_INTERVAL)[0]:
-                incoming.recv(4096)
+            interval = CHECK_INTERVAL if allowed else RETRY_INTERVAL
+            # Short waits notice sleep and a closed menu app without contacting any site.
+            while 0 <= time.time() - checked < interval and (parent is None or os.getppid() == parent):
+                if select.select([incoming], [], [], min(RETRY_INTERVAL, interval))[0]:
+                    incoming.recv(4096)
+                    break
     finally:
         gate.update(False)
         server.shutdown()
@@ -546,7 +554,7 @@ def main():
             return monitor(int(args.args[0]) if args.args else None)
         elif args.action == "pin":
             if BASELINE.exists():
-                raise ValueError("已有达拉斯基准。请先核对出口，不自动覆盖。")
+                raise ValueError("已有俄勒冈基准。请先核对出口，不自动覆盖。")
             before = tunnel_status()
             verify_profile()
             address = fixed_egress()

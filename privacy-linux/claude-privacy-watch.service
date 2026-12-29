@@ -1,0 +1,26 @@
+[Unit]
+Description=Claude privacy and version check (offline)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I -B %h/.claude-privacy-watch/bin/privacy_watch.py timer
+TimeoutStartSec=20
+UMask=0077
+NoNewPrivileges=yes
+PrivateUsers=yes
+PrivateNetwork=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=tmpfs
+BindReadOnlyPaths=%h/.claude-privacy-watch/bin
+BindReadOnlyPaths=-%h/.claude/settings.json -%h/.claude/remote/ccd-cli
+BindReadOnlyPaths=-%h/.npm-global/lib/node_modules/@anthropic-ai/claude-code/package.json
+BindReadOnlyPaths=-%h/.local/lib/node_modules/@anthropic-ai/claude-code/package.json
+BindReadOnlyPaths=-%h/.local/share/claude/versions
+BindPaths=%h/.claude-privacy-watch/state
+ReadWritePaths=%h/.claude-privacy-watch/state
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX
+UnsetEnvironment=CLAUDE_CONFIG_DIR
+StandardOutput=journal
+StandardError=journal

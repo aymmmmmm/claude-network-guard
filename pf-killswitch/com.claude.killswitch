@@ -1,0 +1,26 @@
+# Claude / Anthropic 内核级防直连泄漏规则 (pf anchor)
+# 仅阻止通过非隧道物理网卡（如 en0/en1）直接连接 Claude 官方网段
+# 走 Shadowrocket (127.0.0.1:1082 / utun*) 的代理流量完全不受影响
+
+table <claude_nets> const { 160.79.104.0/21, 153.61.224.0/22, 2607:6bc0::/32 }
+
+# 放行本机回环和常见隧道接口
+pass out quick on lo0 to <claude_nets>
+pass out quick on utun0 to <claude_nets>
+pass out quick on utun1 to <claude_nets>
+pass out quick on utun2 to <claude_nets>
+pass out quick on utun3 to <claude_nets>
+pass out quick on utun4 to <claude_nets>
+pass out quick on utun5 to <claude_nets>
+pass out quick on utun6 to <claude_nets>
+pass out quick on utun7 to <claude_nets>
+pass out quick on utun8 to <claude_nets>
+pass out quick on utun9 to <claude_nets>
+pass out quick on utun10 to <claude_nets>
+pass out quick on utun11 to <claude_nets>
+pass out quick on utun12 to <claude_nets>
+
+# 阻止其他所有物理网卡直连 Claude 官方网段
+# TCP 立即返回 RST 避免应用长时间卡死；其余协议直接丢弃
+block return-rst out quick proto tcp to <claude_nets>
+block drop out quick to <claude_nets>

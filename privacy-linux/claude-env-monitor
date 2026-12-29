@@ -1,0 +1,13 @@
+#!/bin/sh
+# The original command remains the only interface for network monitoring.
+case "$1" in
+    privacy) exec /usr/bin/python3 -I -B "$HOME/.claude-privacy-watch/bin/privacy_watch.py" status ;;
+    privacy-follow) exec /usr/bin/journalctl --user -u claude-privacy-watch.service --grep='Claude 隐私监测|Privacy check unavailable' -f -o cat ;;
+    status)
+        if [ "$#" -eq 1 ]; then
+            /usr/bin/python3 "$HOME/.local/share/claude-env-monitor/monitor.py" status || exit $?
+            /usr/bin/python3 -I -B "$HOME/.claude-privacy-watch/bin/privacy_watch.py" summary || printf '%s\n' '隐私检查暂不可用'
+            exit 0
+        fi ;;
+esac
+exec /usr/bin/python3 "$HOME/.local/share/claude-env-monitor/monitor.py" "$@"

@@ -1,0 +1,11 @@
+[Unit]
+Description=Check Claude privacy settings and installed versions every minute
+
+[Timer]
+OnStartupSec=10s
+OnUnitActiveSec=60s
+AccuracySec=2s
+Unit=claude-privacy-watch.service
+
+[Install]
+WantedBy=timers.target

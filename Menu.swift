@@ -12,13 +12,13 @@ enum GuardCode: String, Decodable {
 
     var title: String {
         switch self {
-        case .ready: "达拉斯线路可用"
+        case .ready: "俄勒冈线路可用"
         case .paused: "Claude Code 已暂停联网"
         case .tunnel: "Shadowrocket 已断开"
         case .tunnelUnknown: "无法确认 Shadowrocket 已连接"
-        case .rules: "需要选回达拉斯配置"
-        case .baseline: "需要先确认达拉斯线路"
-        case .probe: "达拉斯线路未能通过检查"
+        case .rules: "需要选回俄勒冈配置"
+        case .baseline: "需要先确认俄勒冈线路"
+        case .probe: "俄勒冈线路未能通过检查"
         case .address: "检测到 Claude 换了线路"
         case .networkChange: "网络已切换，正在检查"
         }
@@ -26,14 +26,14 @@ enum GuardCode: String, Decodable {
 
     var guidance: String {
         switch self {
-        case .ready: "刚刚确认 Claude 网页和 Claude Code 的服务地址都能经达拉斯访问。"
-        case .paused: "恢复联网前，守护会重新核对固定达拉斯出口。"
+        case .ready: "刚刚确认 Claude 网页和 Claude Code 的服务地址都能经俄勒冈访问。"
+        case .paused: "恢复联网前，守护会重新核对固定俄勒冈出口。"
         case .tunnel, .tunnelUnknown: "请打开 Shadowrocket 并连接。连接恢复后会自动重试。"
-        case .rules: "在 Shadowrocket 选用达拉斯断流熔断配置，把全局路由设为「配置」。"
-        case .baseline: "核实 Shadowrocket 已连到达拉斯，再保存该出口。"
-        case .probe: "已暂停受保护会话的联网。若反复出现，请在 Shadowrocket 检查达拉斯节点。"
-        case .address: "已暂停受保护会话的联网。回到原来的达拉斯出口后会自动恢复。"
-        case .networkChange: "确认仍走达拉斯后，会自动恢复受保护会话的联网。"
+        case .rules: "在 Shadowrocket 选用俄勒冈断流熔断配置，把全局路由设为「配置」。"
+        case .baseline: "核实 Shadowrocket 已连到俄勒冈，再保存该出口。"
+        case .probe: "已暂停受保护会话的联网。若反复出现，请在 Shadowrocket 检查俄勒冈节点。"
+        case .address: "已暂停受保护会话的联网。回到原来的俄勒冈出口后会自动恢复。"
+        case .networkChange: "确认仍走俄勒冈后，会自动恢复受保护会话的联网。"
         }
     }
 }
@@ -153,6 +153,11 @@ final class GuardMenu: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNo
         .appendingPathComponent("Library/Application Support/Claude Network Guard/status.json")
     private var backend: Process?
     private var timer: Timer?
+    private var privacyTimer: Timer?
+    @Published private(set) var privacyReport: PrivacyReport?
+    @Published private(set) var privacyBusy = false
+    @Published private(set) var privacyFailed = false
+    @Published private(set) var privacyUnread = false
     private var dashboard: NSWindow?
     private var incidentWindow: NSWindow?
     @Published private var status: Status?
@@ -222,6 +227,12 @@ final class GuardMenu: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNo
         refresh()
         showDashboard()
         checkNow()
+        privacyTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
+            self?.checkPrivacy()
+        }
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(checkPrivacy), name: NSWorkspace.didWakeNotification, object: nil
+        )
         pathMonitor.pathUpdateHandler = { [weak self] _ in
             DispatchQueue.main.async { self?.networkChanged() }
         }
@@ -240,6 +251,7 @@ final class GuardMenu: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNo
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        privacyTimer?.invalidate()
         timer?.invalidate()
         pathMonitor.cancel()
         if let backend, backend.isRunning { backend.terminate() }
@@ -251,7 +263,7 @@ final class GuardMenu: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNo
         let fileStatus: Status? = {
             guard let data = try? Data(contentsOf: statusURL),
                   let value = try? decoder.decode(Status.self, from: data),
-                  (0..<10).contains(now.timeIntervalSince1970 - value.checked) else { return nil }
+                  (0..<220).contains(now.timeIntervalSince1970 - value.checked) else { return nil }
             return value
         }()
         let foreignOwner = fileStatus.map { $0.pid != backend?.processIdentifier && kill($0.pid, 0) == 0 } ?? false
@@ -286,11 +298,17 @@ final class GuardMenu: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNo
         let symbol = isHealthy ? "checkmark.shield.fill" : isReady ? "xmark.shield.fill" : "shield"
         let tint = isHealthy ? NSColor.systemGreen : isReady ? NSColor.systemRed : NSColor.secondaryLabelColor
         let image = NSImage(systemSymbolName: symbol,
-                            accessibilityDescription: status?.code.title ?? "正在检查达拉斯线路")
+                            accessibilityDescription: status?.code.title ?? "正在检查俄勒冈线路")
         image?.isTemplate = false
         item.button?.image = image?.withSymbolConfiguration(
             .init(paletteColors: [tint]))
-        item.button?.toolTip = status?.code.title ?? unavailableReason ?? "正在核对达拉斯出口"
+        item.button?.toolTip = status?.code.title ?? unavailableReason ?? "正在核对俄勒冈出口"
+        let marker = privacyUnread || privacyFailed ? " •" : ""
+        if item.button?.title != marker {
+            item.length = marker.isEmpty ? NSStatusItem.squareLength : NSStatusItem.variableLength
+            item.button?.imagePosition = .imageLeading
+            item.button?.title = marker
+        }
     }
 
     private func startBackend() {
@@ -329,11 +347,13 @@ final class GuardMenu: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNo
     func menuNeedsUpdate(_ menu: NSMenu) {
         refresh()
         menu.removeAllItems()
-        let summary = menu.addItem(withTitle: status?.code.title ?? unavailableReason ?? "正在核对达拉斯出口",
+        let summary = menu.addItem(withTitle: status?.code.title ?? unavailableReason ?? "正在核对俄勒冈出口",
                                    action: nil, keyEquivalent: "")
         summary.isEnabled = false
         menu.addItem(.separator())
         add("打开守护面板", #selector(showDashboard))
+        add(privacyFailed ? "隐私检查暂不可用" : privacyUnread ? "● 隐私与版本有新记录" : "复查隐私与版本",
+            #selector(openPrivacy), enabled: !privacyBusy)
         add("查看中断记录", #selector(showIncidents))
         add(isRefreshing ? "正在重新检测…" : "重新检测", #selector(checkNow), enabled: !isRefreshing)
         add("运行公网诊断", #selector(checkDashboard), enabled: !auditingPublic)
@@ -397,7 +417,46 @@ final class GuardMenu: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNo
         incidentWindow?.makeKeyAndOrderFront(nil)
     }
 
+    @objc private func openPrivacy() {
+        showDashboard()
+        checkPrivacy()
+        NotificationCenter.default.post(name: .init("guard.revealPrivacy"), object: nil)
+    }
+
+    func markPrivacyRead() {
+        guard let event = privacyReport?.events.first else { return }
+        UserDefaults.standard.set(event.time, forKey: "guardPrivacyReadAt")
+        privacyUnread = false
+    }
+
+    @objc func checkPrivacy() {
+        guard !privacyBusy else { return }
+        privacyBusy = true
+        PrivacyReport.run { [weak self] report in
+            guard let self else { return }
+            self.privacyBusy = false
+            let firstFailure = !self.privacyFailed && report == nil
+            self.privacyFailed = report == nil
+            self.privacyReport = report
+            if let last = report?.events.first {
+                self.privacyUnread = report?.notify == true ||
+                    last.time > UserDefaults.standard.integer(forKey: "guardPrivacyReadAt")
+            } else if report != nil {
+                self.privacyUnread = false
+            }
+            guard self.alertsEnabled, firstFailure || report?.notify == true else { return }
+            let note = UNMutableNotificationContent()
+            note.title = self.tr("Claude 隐私与版本", "Claude privacy and versions")
+            note.body = report?.events.first?.title(self.english)
+                ?? self.tr("隐私检查暂不可用，请查看面板。", "Privacy check unavailable. Check the dashboard.")
+            note.sound = .default
+            UNUserNotificationCenter.current().add(UNNotificationRequest(
+                identifier: "privacy-" + UUID().uuidString, content: note, trigger: nil))
+        }
+    }
+
     @objc func checkNow() {
+        checkPrivacy()
         guard let script, !isRefreshing else { return }
         showDashboard()
         copiedCommand = false
@@ -459,8 +518,8 @@ final class GuardMenu: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNo
             let alert = NSAlert()
             alert.messageText = tr("运行公网诊断", "Run public diagnostics")
             alert.informativeText = tr(
-                "国内出口、Cloudflare、IP 情报、DNS 和 STUN 会连接外部检测服务。服务能看到请求的连接地址。保存的达拉斯原始地址只用于本机比对。",
-                "Route, IP intelligence, DNS and STUN services can see the connection address. The saved Dallas address is compared locally."
+                "国内出口、Cloudflare、IP 情报、DNS 和 STUN 会连接外部检测服务。服务能看到请求的连接地址。保存的俄勒冈原始地址只用于本机比对。",
+                "Route, IP intelligence, DNS and STUN services can see the connection address. The saved Oregon address is compared locally."
             )
             alert.addButton(withTitle: tr("运行公网诊断", "Run public checks"))
             alert.addButton(withTitle: tr("仅本机检测", "Local checks only"))
@@ -546,8 +605,8 @@ final class GuardMenu: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNo
         let alert = NSAlert()
         alert.messageText = tr("一键修复 Shadowrocket", "Repair Shadowrocket")
         alert.informativeText = tr(
-            "确认保存的达拉斯配置后，尝试重新连接 Shadowrocket，再核对 Claude 的两个出口。",
-            "Verify the saved Dallas profile, reconnect the Shadowrocket tunnel if needed, then check both Claude endpoints."
+            "确认保存的俄勒冈配置后，尝试重新连接 Shadowrocket，再核对 Claude 的两个出口。",
+            "Verify the saved Oregon profile, reconnect the Shadowrocket tunnel if needed, then check both Claude endpoints."
         )
         alert.addButton(withTitle: tr("修复并复检", "Repair and recheck"))
         alert.addButton(withTitle: tr("取消", "Cancel"))
@@ -592,7 +651,7 @@ final class GuardMenu: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNo
         switch code {
         case .ready:
             guard previous != nil else { return }
-            body = tr("已核对原达拉斯出口，受保护会话可以联网。", "The Dallas exit is verified. Protected sessions can connect.")
+            body = tr("已核对原俄勒冈出口，受保护会话可以联网。", "The Oregon exit is verified. Protected sessions can connect.")
         case .tunnel, .tunnelUnknown, .address, .probe, .rules, .baseline:
             body = tr(code.title, "Protected sessions are blocked. See the dashboard for details.")
         case .networkChange, .paused:
@@ -781,6 +840,7 @@ struct GuardDashboard: View {
             VStack(spacing: 0) {
                 toolbar
                 Divider().opacity(0.6)
+                ScrollViewReader { reader in
                 ScrollView {
                     VStack(alignment: .leading, spacing: 14) {
                         statusCard
@@ -802,12 +862,20 @@ struct GuardDashboard: View {
                             cliCard
                             hostCard
                         }
+                        PrivacyPanel(report: controller.privacyReport, english: controller.english,
+                                     busy: controller.privacyBusy, failed: controller.privacyFailed,
+                                     unread: controller.privacyUnread, scan: controller.checkPrivacy,
+                                     acknowledge: controller.markPrivacyRead).id("privacy")
                         history
                         details
                     }
                     .padding(20)
                     .frame(maxWidth: 1260)
                     .frame(maxWidth: .infinity)
+                }
+                .onReceive(NotificationCenter.default.publisher(for: .init("guard.revealPrivacy"))) { _ in
+                    reader.scrollTo("privacy", anchor: .top)
+                }
                 }
             }
         }
@@ -872,7 +940,7 @@ struct GuardDashboard: View {
                       systemImage: controller.alertsEnabled ? "bell.badge" : "bell.slash")
             }
             .buttonStyle(DashboardButton())
-            .help(tr("开关异常通知。固定达拉斯守护持续运行。", "Toggle alerts. The Dallas network guard stays active."))
+            .help(tr("开关异常通知。固定俄勒冈守护持续运行。", "Toggle alerts. The Oregon network guard stays active."))
             Button {
                 controller.hideIP.toggle()
             } label: {
@@ -918,7 +986,7 @@ struct GuardDashboard: View {
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 5) {
                 HStack(spacing: 9) {
-                    Text(controller.unavailableReason ?? tr(controller.code?.title ?? "正在核对达拉斯线路", "Fixed Dallas exit"))
+                    Text(controller.unavailableReason ?? tr(controller.code?.title ?? "正在核对俄勒冈线路", "Fixed Oregon exit"))
                         .font(.headline.weight(.semibold))
                         .accessibilityAddTraits(.isHeader)
                     DashboardBadge(title: statusLabel, color: statusTint)
@@ -943,29 +1011,29 @@ struct GuardDashboard: View {
 
     private var statusDetail: String {
         if controller.anotherGuardRunning {
-            return tr("旧版仍负责当前连接。退出旧版后，对齐版会自动接管并核对达拉斯出口。",
-                      "The other version still owns the active connections. Quit it to let this version verify Dallas and take over.")
+            return tr("旧版仍负责当前连接。退出旧版后，对齐版会自动接管并核对俄勒冈出口。",
+                      "The other version still owns the active connections. Quit it to let this version verify Oregon and take over.")
         }
         if controller.workerFailed {
-            return tr("后台会自动重试。可暂时查看本机达拉斯基准。", "The worker will retry. The saved Dallas baseline is available below.")
+            return tr("后台会自动重试。可暂时查看本机俄勒冈基准。", "The worker will retry. The saved Oregon baseline is available below.")
         }
         if controller.copiedCommand && controller.isHealthy {
             return tr("命令已复制，粘贴到本机终端启动受保护会话。", "Paste the copied command in Terminal to start a protected session.")
         }
         switch controller.repairResult {
         case "reconnected":
-            return tr("Shadowrocket 已重新连接，守护正在复核达拉斯。", "Shadowrocket reconnected. The guard will verify the Dallas exit.")
+            return tr("Shadowrocket 已重新连接，守护正在复核俄勒冈。", "Shadowrocket reconnected. The guard will verify the Oregon exit.")
         case "already_connected":
             return tr("Shadowrocket 已在线，已请求出口复检。", "Shadowrocket is online. A recheck was requested.")
         case "check_profile":
-            return tr("当前无法验证固定达拉斯配置，请在 Shadowrocket 核对。", "Verify the saved Dallas profile in Shadowrocket.")
+            return tr("当前无法验证固定俄勒冈配置，请在 Shadowrocket 核对。", "Verify the saved Oregon profile in Shadowrocket.")
         case "manual":
             return tr("自动重连未完成，请在 Shadowrocket 手动连接。", "Automatic reconnection did not complete. Open Shadowrocket to connect.")
         default:
             break
         }
         return tr(controller.code?.guidance ?? "出口核对通过后，即可启动受保护的会话。",
-                  "Both Claude endpoints must match the saved Dallas IPv4 before the protected CLI can connect.")
+                  "Both Claude endpoints must match the saved Oregon IPv4 before the protected CLI can connect.")
     }
 
     private func routeCard(_ title: String, icon: String, result: AuditExit?) -> some View {
@@ -992,7 +1060,7 @@ struct GuardDashboard: View {
                 Spacer(minLength: 2)
                 copyAddress(address)
             }
-            caption(tr("达拉斯基准 ", "Dallas baseline ") + displayedAddress(controller.baselineIPv4))
+            caption(tr("俄勒冈基准 ", "Oregon baseline ") + displayedAddress(controller.baselineIPv4))
             if address != nil && !verified {
                 caption(tr("仅显示已测出口，双入口尚未同时通过。", "Showing an observed exit. Both endpoints still need to pass."))
             }
@@ -1084,8 +1152,8 @@ struct GuardDashboard: View {
             metric(tr("Claude 出口地区", "Claude exit region"),
                    controller.isHealthy ? tr("美国 (US)", "United States (US)") : unknown)
             if intelligence != nil && !controller.isHealthy {
-                caption(tr("以上为达拉斯基准地址的情报。当前线路仍待核验。",
-                           "Intelligence for the Dallas baseline. The current route still needs verification."))
+                caption(tr("以上为俄勒冈基准地址的情报。当前线路仍待核验。",
+                           "Intelligence for the Oregon baseline. The current route still needs verification."))
             }
         }
     }
@@ -1100,7 +1168,7 @@ struct GuardDashboard: View {
             return tr("出口已核验。重新检测可更新 IP 情报。", "Exit verified. Refresh to load IP intelligence.")
         }
         if !controller.isHealthy {
-            return tr("等待 Claude 达拉斯出口通过核验。", "Waiting for the Claude Dallas exit to be verified.")
+            return tr("等待 Claude 俄勒冈出口通过核验。", "Waiting for the Claude Oregon exit to be verified.")
         }
         return tr("情报数据不足或服务未响应。", "Intelligence data is incomplete or unavailable.")
     }
@@ -1241,7 +1309,7 @@ struct GuardDashboard: View {
             let tunnel = controller.diagnostic("tunnel")
             metric("Shadowrocket / TUN", tunnel.map { $0.state == "on" ? tr("在线", "Online")
                    : $0.state == "off" ? tr("断开", "Disconnected") : unknown } ?? unknown)
-            metric(tr("达拉斯配置", "Dallas profile"),
+            metric(tr("俄勒冈配置", "Oregon profile"),
                    controller.diagnostic("rules")?.state == "matched" ? tr("已匹配", "Matched") : tr("待确认", "Needs verification"))
             metric(tr("系统时区", "System time zone"), controller.diagnostic("time")?.value ?? TimeZone.current.identifier)
             metric(tr("出口时区", "Exit time zone"), intelligence?.timezone ?? unknown)
@@ -1354,14 +1422,14 @@ struct GuardDashboard: View {
             return Finding(title: "终端连接", result: value.state == "off" ? "代理通道已断开" : "尚未确认",
                            impact: "请在 Shadowrocket 确认连接已开启。", attention: true)
         case ("rules", "matched"):
-            return Finding(title: "Claude 固定线路", result: "已设为达拉斯",
-                           impact: "达拉斯掉线时，Claude 不会自动切换到别的节点。")
+            return Finding(title: "Claude 固定线路", result: "已设为俄勒冈",
+                           impact: "俄勒冈掉线时，Claude 不会自动切换到别的节点。")
         case ("rules", "different"):
-            return Finding(title: "Claude 固定线路", result: "需要选回达拉斯配置",
-                           impact: "在 Shadowrocket 选回达拉斯断流熔断配置。", attention: true)
+            return Finding(title: "Claude 固定线路", result: "需要选回俄勒冈配置",
+                           impact: "在 Shadowrocket 选回俄勒冈断流熔断配置。", attention: true)
         case ("rules", _):
             return Finding(title: "Claude 固定线路",
-                           result: controller.isHealthy ? "已实测达拉斯出口" : "尚未确认达拉斯",
+                           result: controller.isHealthy ? "已实测俄勒冈出口" : "尚未确认俄勒冈",
                            impact: "当前线路以 Claude 的实测结果为准。",
                            attention: !controller.isHealthy)
         case ("ipv6", "absent"):
@@ -1409,7 +1477,7 @@ struct GuardDashboard: View {
         let date = Date(timeIntervalSince1970: browser.checked).formatted(date: .omitted, time: .shortened)
         switch browser.state {
         case "aligned":
-            return Finding(title: title, result: "上次与达拉斯一致", impact: "\(date) 的测试结果。更换浏览器或网络后可重新检测。")
+            return Finding(title: title, result: "上次与俄勒冈一致", impact: "\(date) 的测试结果。更换浏览器或网络后可重新检测。")
         case "different":
             return Finding(title: title, result: "上次发现不同地址", impact: "\(date) 的测试结果。请在浏览器检查 WebRTC 设置。",
                            attention: true)

@@ -10,7 +10,7 @@
   output { display: block; margin-top: 1.2rem; white-space: pre-wrap; }
 </style>
 <h1>WebRTC 出口检查</h1>
-<p>在你使用 Claude 的浏览器里运行。点击后，此页会向 Google 的公开 STUN 服务发送测试请求，并把浏览器返回的地址与已记录的达拉斯出口比较。</p>
+<p>在你使用 Claude 的浏览器里运行。点击后，此页会向 Google 的公开 STUN 服务发送测试请求，并把浏览器返回的地址与已记录的俄勒冈出口比较。</p>
 <button id="test">运行 WebRTC 检测</button>
 <output id="result" aria-live="polite"></output>
 <script>
@@ -48,9 +48,9 @@ button.onclick = async () => {
     if (!publicAddresses.length) {
       show('not_seen', '本次没有看到公网地址。浏览器隐藏地址或测试服务无法连通，都可能出现这个结果。');
     } else if (!baseline) {
-      show('unknown', '看到了公网地址。记录达拉斯出口后才能比较。');
+      show('unknown', '看到了公网地址。记录俄勒冈出口后才能比较。');
     } else if (publicAddresses.every(address => address === baseline)) {
-      show('aligned', '这次测试看到的公网地址和达拉斯出口一致。');
+      show('aligned', '这次测试看到的公网地址和俄勒冈出口一致。');
     } else {
       show('different', '浏览器实时连接出现了不同的公网地址。请检查浏览器的 WebRTC 设置。\n' + publicAddresses.join('\n'));
     }
